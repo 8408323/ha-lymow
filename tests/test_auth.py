@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -281,6 +282,96 @@ class TestLymowAuthRefreshTokens:
             m.post(_COGNITO_IDP_EU, status=400, body='{"__type":"TooManyRequestsException"}')
             with pytest.raises(LymowAuthConnectionError):
                 await auth_client._srp_login("u", "p", "eu-west-1", "eu-west-1_6qNPbnrrd", "test-client-id")
+
+
+_SRP_ARGS = ("user@example.com", "password", "eu-west-1", "eu-west-1_6qNPbnrrd", "test-client-id")
+_IDENTITY_OK = {"IdentityId": "eu-west-1:abc"}
+_CREDS_OK = {"Credentials": {"AccessKeyId": "AK", "SecretKey": "SK", "SessionToken": "ST"}}
+
+
+class TestLymowAuthMalformedResponses:
+    """HTML error pages and truncated bodies are outages (retry), never a rejected login."""
+
+    async def test_srp_challenge_html_page_is_transient(self, auth_client):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDP_EU, status=200, body="<html>Bad gateway</html>")
+            with pytest.raises(LymowAuthConnectionError, match="not valid JSON"):
+                await auth_client._srp_login(*_SRP_ARGS)
+
+    @pytest.mark.parametrize("payload", [{}, [], {"ChallengeParameters": {"SALT": "aa"}}])
+    async def test_srp_challenge_missing_fields_is_transient(self, auth_client, payload):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDP_EU, payload=payload)
+            with pytest.raises(LymowAuthConnectionError, match="missing required fields"):
+                await auth_client._srp_login(*_SRP_ARGS)
+
+    async def test_srp_result_html_page_is_transient(self, auth_client):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDP_EU, payload=_FAKE_CHALLENGE)
+            m.post(_COGNITO_IDP_EU, status=200, body="<html>")
+            with pytest.raises(LymowAuthConnectionError, match="not valid JSON"):
+                await auth_client._srp_login(*_SRP_ARGS)
+
+    @pytest.mark.parametrize("payload", [{}, {"AuthenticationResult": {"AccessToken": "a"}}])
+    async def test_srp_result_missing_tokens_is_transient(self, auth_client, payload):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDP_EU, payload=_FAKE_CHALLENGE)
+            m.post(_COGNITO_IDP_EU, payload=payload)
+            with pytest.raises(LymowAuthConnectionError, match="missing required fields"):
+                await auth_client._srp_login(*_SRP_ARGS)
+
+    async def test_srp_extra_challenge_needs_the_user(self, auth_client):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDP_EU, payload=_FAKE_CHALLENGE)
+            m.post(_COGNITO_IDP_EU, payload={"ChallengeName": "SMS_MFA"})
+            with pytest.raises(LymowAuthError, match="additional sign-in step") as exc_info:
+                await auth_client._srp_login(*_SRP_ARGS)
+        assert not isinstance(exc_info.value, LymowAuthConnectionError)
+
+    async def test_refresh_tokens_html_page_is_transient(self, auth_client):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDP_EU, status=200, body="<html>")
+            with pytest.raises(LymowAuthConnectionError, match="not valid JSON"):
+                await auth_client.refresh_tokens("refresh-token", "eu-west-1")
+
+    async def test_login_counts_malformed_replies_as_retryable(self, auth_client):
+        with aioresponses() as m:
+            m.post(re.compile(r"https://cognito-idp\..+"), status=200, body="<html>", repeat=True)
+            with pytest.raises(LymowAuthConnectionError, match="Login failed for all regions"):
+                await auth_client.login("user", "pass")
+
+
+class TestGetAwsCredentials:
+    async def test_success(self, auth_client):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDENTITY_EU, payload=_IDENTITY_OK)
+            m.post(_COGNITO_IDENTITY_EU, payload=_CREDS_OK)
+            result = await auth_client.get_aws_credentials("id-token", "eu-west-1")
+        assert result == {"identity_id": "eu-west-1:abc", "credentials": _CREDS_OK["Credentials"]}
+
+    async def test_http_error_is_a_client_error(self, auth_client):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDENTITY_EU, status=503)
+            with pytest.raises(aiohttp.ClientResponseError):
+                await auth_client.get_aws_credentials("id-token", "eu-west-1")
+
+    @pytest.mark.parametrize("body", ["<html>", "[]", "{}", '{"IdentityId": ""}'])
+    async def test_get_id_garbage_is_transient(self, auth_client, body):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDENTITY_EU, status=200, body=body)
+            with pytest.raises(LymowAuthConnectionError):
+                await auth_client.get_aws_credentials("id-token", "eu-west-1")
+
+    @pytest.mark.parametrize(
+        "body",
+        ["<html>", "[]", "{}", '{"Credentials": {"AccessKeyId": "AK"}}'],
+    )
+    async def test_credentials_garbage_is_transient(self, auth_client, body):
+        with aioresponses() as m:
+            m.post(_COGNITO_IDENTITY_EU, payload=_IDENTITY_OK)
+            m.post(_COGNITO_IDENTITY_EU, status=200, body=body)
+            with pytest.raises(LymowAuthConnectionError):
+                await auth_client.get_aws_credentials("id-token", "eu-west-1")
 
 
 class TestLymowAuthOAuth:
