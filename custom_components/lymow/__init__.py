@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+import aiomqtt
 from homeassistant.components import persistent_notification
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
@@ -47,6 +48,12 @@ _LEGACY_DASHBOARD = "lymow-mower"
 # Thing names go into MQTT topics, REST paths and storage keys: no separators,
 # wildcards, whitespace or control characters.
 _THING_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+# Failures that mean "the cloud isn't reachable right now": retry the setup. DNS
+# (socket.gaierror) and TimeoutError are OSError; aiohttp wraps connect/TLS errors
+# in ClientError; LymowAuthConnectionError is auth.py's 5xx/throttle/garbled reply.
+_TRANSIENT_ERRORS = (LymowAuthConnectionError, aiohttp.ClientError, OSError)
+# aiomqtt turns connect errors (including DNS and TLS) and ack timeouts into MqttError.
+_MQTT_TRANSIENT_ERRORS = (aiomqtt.MqttError, OSError)
 
 
 def _read_version() -> str:
@@ -168,7 +175,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if isinstance(refresh_token, str):
         _update_refresh_token(hass, entry, refresh_token)
 
-    creds = await auth.get_aws_credentials(tokens["IdToken"], region)
+    try:
+        creds = await auth.get_aws_credentials(tokens["IdToken"], region)
+    except _TRANSIENT_ERRORS as exc:
+        raise ConfigEntryNotReady(f"Lymow AWS credential exchange failed ({type(exc).__name__})") from exc
     aws = creds["credentials"]
 
     client = LymowApiClient(
@@ -182,9 +192,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     client.update_aws_credentials(aws["AccessKeyId"], aws["SecretKey"], aws.get("SessionToken"))
 
     # The cloud's device list is untrusted: keep only records with a usable thing name.
+    try:
+        device_list = await client.get_devices()
+    except (*_TRANSIENT_ERRORS, ValueError) as exc:
+        raise ConfigEntryNotReady(f"Lymow device list request failed ({type(exc).__name__})") from exc
+    if not isinstance(device_list, list):
+        raise ConfigEntryNotReady("Lymow device list response was malformed")
     devices = [
         d
-        for d in await client.get_devices()
+        for d in device_list
         if isinstance(d, dict)
         and isinstance(d.get("deviceThingName"), str)
         and _THING_RE.fullmatch(d["deviceThingName"])
@@ -219,29 +235,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_load_names()
     await coordinator.async_config_entry_first_refresh()
 
-    await mqtt_client.connect(
-        things=things,
-        access_key=aws["AccessKeyId"],
-        secret_key=aws["SecretKey"],
-        session_token=aws.get("SessionToken"),
-    )
+    try:
+        await mqtt_client.connect(
+            things=things,
+            access_key=aws["AccessKeyId"],
+            secret_key=aws["SecretKey"],
+            session_token=aws.get("SessionToken"),
+        )
 
-    # Proactively request map + schedule + config data so zone, schedule and
-    # settings entities populate without waiting for the user to trigger a query.
-    # This runs after connect() so the publishes aren't dropped — the per-poll
-    # startup gate can't query reliably because the first poll precedes connect.
-    await coordinator.async_query_all_maps()
-    await coordinator.async_query_all_schedules()
-    await coordinator.async_query_all_robot_configs()
+        # Proactively request map + schedule + config data so zone, schedule and
+        # settings entities populate without waiting for the user to trigger a query.
+        # This runs after connect() so the publishes aren't dropped — the per-poll
+        # startup gate can't query reliably because the first poll precedes connect.
+        await coordinator.async_query_all_maps()
+        await coordinator.async_query_all_schedules()
+        await coordinator.async_query_all_robot_configs()
 
-    _LOGGER.debug("Lymow setup complete: %d device(s) in region %s", len(devices), region)
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+        _LOGGER.debug("Lymow setup complete: %d device(s) in region %s", len(devices), region)
+        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
-    # Reload the entry when options change so edits (e.g. the camera RTSP
-    # path/port) take effect without a manual reload.
-    entry.async_on_unload(entry.add_update_listener(partial(_async_reload_entry, options=dict(entry.options))))
+        # Reload the entry when options change so edits (e.g. the camera RTSP
+        # path/port) take effect without a manual reload.
+        entry.async_on_unload(entry.add_update_listener(partial(_async_reload_entry, options=dict(entry.options))))
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException as err:
+        # A failed setup is never unloaded by HA: stop the MQTT listener started above.
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        await _async_close_mqtt(mqtt_client)
+        if isinstance(err, _MQTT_TRANSIENT_ERRORS):
+            raise ConfigEntryNotReady(f"Lymow MQTT setup failed: {err}") from err
+        raise
     # Announce the new coordinator only now: before the platforms exist the mower
     # entity isn't in the service registry, so panel calls would silently do nothing.
     websocket_api.notify_coordinators_changed(hass)
@@ -296,11 +320,18 @@ async def _async_authenticate_entry(
                 tokens = await auth.login_region(username, password, stored_region)
         else:
             tokens = await auth.login(username, password)
-    except (LymowAuthConnectionError, aiohttp.ClientError, TimeoutError) as exc:
+    except _TRANSIENT_ERRORS as exc:
         raise ConfigEntryNotReady(f"Lymow login failed: {exc}") from exc
     except LymowAuthError as exc:
         raise ConfigEntryAuthFailed("Lymow password was rejected") from exc
     return tokens, tokens["region"]
+
+
+async def _async_close_mqtt(mqtt_client: LymowMqttClient) -> None:
+    try:
+        await mqtt_client.disconnect()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("MQTT cleanup after a failed setup raised", exc_info=True)
 
 
 def _update_refresh_token(hass: HomeAssistant, entry: ConfigEntry, refresh_token: str) -> None:

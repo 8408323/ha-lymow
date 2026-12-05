@@ -216,7 +216,7 @@ def _setup_auth(
     auth.login_region = (
         AsyncMock(return_value={"AccessToken": "at3", "IdToken": "it3", "RefreshToken": "rt3", "ExpiresIn": 3600})
         if login_ok
-        else AsyncMock(side_effect=ValueError("bad creds"))
+        else AsyncMock(side_effect=LymowAuthError("bad creds"))
     )
     auth.refresh_oauth_tokens = (
         AsyncMock(
@@ -362,6 +362,30 @@ async def test_ensure_auth_transient_relogin_failure_raises_update_failed() -> N
     auth.login_region.side_effect = LymowAuthConnectionError("down")
     coord._token_expiry = datetime.now(UTC)
     with pytest.raises(UpdateFailed):
+        await coord._async_ensure_auth()
+
+
+@pytest.mark.asyncio
+async def test_ensure_auth_dns_failure_during_relogin_is_update_failed_not_reauth() -> None:
+    import socket
+
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+
+    coord, _, _ = _make_coordinator()
+    auth = _setup_auth(coord, refresh_ok=False)
+    auth.login_region.side_effect = socket.gaierror(-3, "Temporary failure in name resolution")
+    coord._token_expiry = datetime.now(UTC)
+    with pytest.raises(UpdateFailed):
+        await coord._async_ensure_auth()
+
+
+@pytest.mark.asyncio
+async def test_ensure_auth_unexpected_relogin_error_is_not_turned_into_reauth() -> None:
+    coord, _, _ = _make_coordinator()
+    auth = _setup_auth(coord, refresh_ok=False)
+    auth.login_region.side_effect = KeyError("AuthenticationResult")
+    coord._token_expiry = datetime.now(UTC)
+    with pytest.raises(KeyError):
         await coord._async_ensure_auth()
 
 
