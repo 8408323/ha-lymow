@@ -15,12 +15,16 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 import asyncio
 import importlib.util
+import json
 import os
+import socket
 import sys
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
+import aiomqtt
 import pytest
 
 _BASE = os.path.join(os.path.dirname(__file__), "..", "custom_components", "lymow")
@@ -947,3 +951,169 @@ async def test_panel_init_retry_skips_steps_already_done() -> None:
         await _lymow._async_init_panel(hass)
     ws_reg.assert_called_once()
     hass.http.async_register_static_paths.assert_awaited_once()
+
+
+# ── transient failures during setup must retry, not strand the entry ─────────────
+
+_DNS_DOWN = aiohttp.ClientConnectorDNSError(MagicMock(), OSError(-3, "Timeout while contacting DNS servers"))
+_TRANSIENT_NETWORK_ERRORS = [
+    pytest.param(_DNS_DOWN, id="aiohttp-dns"),
+    pytest.param(socket.gaierror(-3, "Temporary failure in name resolution"), id="gaierror"),
+    pytest.param(ConnectionResetError(), id="connection-reset"),
+    pytest.param(TimeoutError(), id="timeout"),
+    pytest.param(asyncio.TimeoutError(), id="asyncio-timeout"),
+    pytest.param(aiohttp.ClientSSLError(MagicMock(), OSError("tls")), id="tls"),
+    pytest.param(
+        aiohttp.ClientResponseError(MagicMock(), (), status=503, message="Service Unavailable"), id="http-5xx"
+    ),
+    pytest.param(aiohttp.ServerDisconnectedError(), id="disconnected"),
+    pytest.param(LymowAuthConnectionError("garbled"), id="auth-connection"),
+]
+
+
+async def _setup(hass, entry, *, auth=None, client=None, mqtt=None, coord=None):
+    auth = auth or _make_auth(_make_tokens(), _make_creds())
+    client = client or _make_client()
+    mqtt = mqtt or _make_mqtt()
+    mqtt.disconnect = AsyncMock()
+    coord = coord or _make_coordinator()
+    with (
+        patch("lymow.async_get_clientsession", return_value=MagicMock()),
+        patch("lymow.LymowAuth", return_value=auth),
+        patch("lymow.LymowApiClient", return_value=client),
+        patch("lymow.LymowMqttClient", return_value=mqtt),
+        patch("lymow.LymowCoordinator", return_value=coord),
+    ):
+        return await async_setup_entry(hass, entry)
+
+
+@pytest.mark.parametrize("error", _TRANSIENT_NETWORK_ERRORS)
+async def test_setup_aws_credential_exchange_network_error_is_not_ready(error) -> None:
+    auth = _make_auth(_make_tokens(), _make_creds())
+    auth.get_aws_credentials.side_effect = error
+    with pytest.raises(ConfigEntryNotReady, match="credential exchange"):
+        await _setup(_make_hass(), _make_entry(), auth=auth)
+
+
+@pytest.mark.parametrize("error", _TRANSIENT_NETWORK_ERRORS)
+async def test_setup_password_login_network_error_is_not_ready(error) -> None:
+    auth = _make_auth(_make_tokens(), _make_creds())
+    auth.login_region.side_effect = error
+    with pytest.raises(ConfigEntryNotReady):
+        await _setup(_make_hass(), _make_entry(), auth=auth)
+
+
+async def test_setup_refresh_dns_failure_then_login_dns_failure_is_not_ready() -> None:
+    """The refresh-token path falls back to SRP; both failing on DNS retries rather than reauths."""
+    auth = _make_auth(_make_tokens(), _make_creds())
+    auth.refresh_tokens.side_effect = _DNS_DOWN
+    auth.login_region.side_effect = _DNS_DOWN
+    with pytest.raises(ConfigEntryNotReady):
+        await _setup(_make_hass(), _make_entry(refresh_token="stored-refresh"), auth=auth)
+    auth.login_region.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [*_TRANSIENT_NETWORK_ERRORS, pytest.param(json.JSONDecodeError("Expecting value", "<html>", 0), id="html-page")],
+)
+async def test_setup_device_list_error_is_not_ready(error) -> None:
+    client = _make_client()
+    client.get_devices.side_effect = error
+    with pytest.raises(ConfigEntryNotReady, match="device list"):
+        await _setup(_make_hass(), _make_entry(), client=client)
+
+
+async def test_setup_device_list_error_message_has_no_url_or_identity() -> None:
+    client = _make_client()
+    client.get_devices.side_effect = aiohttp.ClientResponseError(
+        MagicMock(), (), status=503, message="https://x/?identityId=eu-west-1:secret"
+    )
+    with pytest.raises(ConfigEntryNotReady) as exc_info:
+        await _setup(_make_hass(), _make_entry(), client=client)
+    assert "secret" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("payload", [{"message": "Too Many Requests"}, None, "oops"])
+async def test_setup_non_list_device_list_is_not_ready(payload) -> None:
+    client = _make_client()
+    client.get_devices.return_value = payload
+    with pytest.raises(ConfigEntryNotReady, match="malformed"):
+        await _setup(_make_hass(), _make_entry(), client=client)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(aiomqtt.MqttError("[Errno -3] Temporary failure in name resolution"), id="mqtt-error"),
+        pytest.param(aiomqtt.MqttCodeError(5, "not authorized"), id="mqtt-code-error"),
+        pytest.param(socket.gaierror(-3, "dns"), id="gaierror"),
+        pytest.param(TimeoutError(), id="timeout"),
+    ],
+)
+async def test_setup_mqtt_connect_failure_is_not_ready(error) -> None:
+    hass = _make_hass()
+    mqtt = _make_mqtt()
+    mqtt.connect.side_effect = error
+    with pytest.raises(ConfigEntryNotReady, match="MQTT"):
+        await _setup(hass, _make_entry(), mqtt=mqtt)
+    mqtt.disconnect.assert_awaited_once()
+    assert DOMAIN not in hass.data or "eid-1" not in hass.data[DOMAIN]
+
+
+async def test_setup_failed_startup_query_closes_mqtt_and_retries() -> None:
+    """A publish that fails right after connecting must not leave the listener running."""
+    hass = _make_hass()
+    mqtt = _make_mqtt()
+    coord = _make_coordinator()
+    coord.async_query_all_schedules.side_effect = aiomqtt.MqttError("Operation timed out")
+    with pytest.raises(ConfigEntryNotReady, match="Operation timed out"):
+        await _setup(hass, _make_entry(), mqtt=mqtt, coord=coord)
+    mqtt.disconnect.assert_awaited_once()
+    hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+
+
+async def test_setup_cleanup_failure_does_not_mask_not_ready() -> None:
+    mqtt = _make_mqtt()
+    mqtt.connect.side_effect = aiomqtt.MqttError("down")
+    mqtt.disconnect = AsyncMock(side_effect=aiomqtt.MqttError("already closed"))
+    with (
+        patch("lymow.async_get_clientsession", return_value=MagicMock()),
+        patch("lymow.LymowAuth", return_value=_make_auth(_make_tokens(), _make_creds())),
+        patch("lymow.LymowApiClient", return_value=_make_client()),
+        patch("lymow.LymowMqttClient", return_value=mqtt),
+        patch("lymow.LymowCoordinator", return_value=_make_coordinator()),
+        pytest.raises(ConfigEntryNotReady, match="down"),
+    ):
+        await async_setup_entry(_make_hass(), _make_entry())
+
+
+async def test_setup_unexpected_error_after_connect_cleans_up_and_propagates() -> None:
+    """Programming bugs stay visible (not NotReady) but still stop MQTT and drop the coordinator."""
+    hass = _make_hass()
+    hass.config_entries.async_forward_entry_setups.side_effect = RuntimeError("bug")
+    mqtt = _make_mqtt()
+    with pytest.raises(RuntimeError, match="bug"):
+        await _setup(hass, _make_entry(), mqtt=mqtt)
+    mqtt.disconnect.assert_awaited_once()
+    assert "eid-1" not in hass.data.get(DOMAIN, {})
+
+
+async def test_setup_cancellation_cleans_up_mqtt() -> None:
+    hass = _make_hass()
+    mqtt = _make_mqtt()
+    mqtt.connect.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await _setup(hass, _make_entry(), mqtt=mqtt)
+    mqtt.disconnect.assert_awaited_once()
+
+
+async def test_setup_retry_after_transient_failure_succeeds() -> None:
+    """A second attempt after a DNS blip sets up normally (no leftover shared-init state)."""
+    hass = _make_hass()
+    entry = _make_entry()
+    auth = _make_auth(_make_tokens(), _make_creds())
+    auth.get_aws_credentials.side_effect = [_DNS_DOWN, _make_creds()]
+    with pytest.raises(ConfigEntryNotReady):
+        await _setup(hass, entry, auth=auth)
+    assert await _setup(hass, entry, auth=auth) is True

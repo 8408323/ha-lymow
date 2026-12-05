@@ -59,6 +59,18 @@ def _http_error(status: int, message: str) -> LymowAuthError:
     return (LymowAuthConnectionError if transient else LymowAuthError)(message)
 
 
+async def _read_json(resp: aiohttp.ClientResponse, what: str) -> Any:
+    """An HTML error page or truncated body is an outage, not rejected credentials."""
+    try:
+        return await resp.json(content_type=None)
+    except ValueError as exc:
+        raise LymowAuthConnectionError(f"{what} response was not valid JSON") from exc
+
+
+def _has_str_fields(data: Any, keys: tuple[str, ...]) -> bool:
+    return isinstance(data, dict) and all(isinstance(data.get(k), str) and data[k] for k in keys)
+
+
 def _pad_hex(n: int) -> str:
     h = hex(n)[2:]
     if len(h) % 2:
@@ -259,7 +271,7 @@ class LymowAuth:
                 return await self.login_region(username, password, region)
             except Exception as exc:
                 _LOGGER.debug("[%s] login failed: %s", region, exc)
-                any_transient |= isinstance(exc, (LymowAuthConnectionError, aiohttp.ClientError, TimeoutError))
+                any_transient |= isinstance(exc, (LymowAuthConnectionError, aiohttp.ClientError, OSError))
                 continue
         # A region that didn't answer may be the account's real one, so any
         # transient failure keeps the overall result retryable.
@@ -303,9 +315,11 @@ class LymowAuth:
             if not resp.ok:
                 body = await resp.text()
                 raise _http_error(resp.status, f"HTTP {resp.status}: {body}")
-            data = await resp.json(content_type=None)
+            data = await _read_json(resp, "Cognito challenge")
 
-        params = data["ChallengeParameters"]
+        params = data.get("ChallengeParameters") if isinstance(data, dict) else None
+        if not _has_str_fields(params, ("USER_ID_FOR_SRP", "SALT", "SRP_B", "SECRET_BLOCK")):
+            raise LymowAuthConnectionError("Cognito challenge response was missing required fields")
         now = datetime.now(UTC)
         # Cognito requires day without leading zero: "Mon Jan 1 00:00:00 UTC 2024"
         timestamp = f"{now.strftime('%a %b')} {now.day} {now.strftime('%H:%M:%S UTC %Y')}"
@@ -334,9 +348,14 @@ class LymowAuth:
             if not resp.ok:
                 body = await resp.text()
                 raise _http_error(resp.status, f"HTTP {resp.status}: {body}")
-            data = await resp.json(content_type=None)
+            data = await _read_json(resp, "Cognito login")
 
-        return data["AuthenticationResult"]
+        result = data.get("AuthenticationResult") if isinstance(data, dict) else None
+        if not _has_str_fields(result, ("AccessToken", "IdToken")):
+            if isinstance(data, dict) and data.get("ChallengeName"):
+                raise LymowAuthError("Cognito requires an additional sign-in step")
+            raise LymowAuthConnectionError("Cognito login response was missing required fields")
+        return result
 
     async def refresh_tokens(self, refresh_token: str, region: str) -> dict[str, Any]:
         """Use a RefreshToken to obtain a fresh AccessToken + IdToken."""
@@ -356,7 +375,7 @@ class LymowAuth:
             if not resp.ok:
                 body = await resp.text()
                 raise ValueError(f"Token refresh failed HTTP {resp.status}: {body}")
-            data = await resp.json(content_type=None)
+            data = await _read_json(resp, "Token refresh")
         result = data.get("AuthenticationResult") if isinstance(data, dict) else None
         if not isinstance(result, dict) or not all(isinstance(result.get(k), str) for k in ("AccessToken", "IdToken")):
             raise LymowAuthConnectionError("Token refresh response was missing required fields")
@@ -384,8 +403,10 @@ class LymowAuth:
             headers=headers,
         ) as resp:
             resp.raise_for_status()
-            get_id = await resp.json(content_type=None)
+            get_id = await _read_json(resp, "Cognito identity")
 
+        if not _has_str_fields(get_id, ("IdentityId",)):
+            raise LymowAuthConnectionError("Cognito identity response was missing required fields")
         identity_id = get_id["IdentityId"]
 
         headers["X-Amz-Target"] = "AWSCognitoIdentityService.GetCredentialsForIdentity"
@@ -398,9 +419,12 @@ class LymowAuth:
             headers=headers,
         ) as resp:
             resp.raise_for_status()
-            creds = await resp.json(content_type=None)
+            creds = await _read_json(resp, "Cognito credentials")
 
+        credentials = creds.get("Credentials") if isinstance(creds, dict) else None
+        if not _has_str_fields(credentials, ("AccessKeyId", "SecretKey")):
+            raise LymowAuthConnectionError("Cognito credentials response was missing required fields")
         return {
             "identity_id": identity_id,
-            "credentials": creds["Credentials"],
+            "credentials": credentials,
         }
