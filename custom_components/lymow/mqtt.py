@@ -129,6 +129,7 @@ class LymowMqttClient:
         self._things: list[str] = []
         self._client: aiomqtt.Client | None = None
         self._listen_task: asyncio.Task | None = None
+        self._connection_lost = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -139,6 +140,11 @@ class LymowMqttClient:
         """True once a connection is established — commands published before this
         are dropped, so callers (e.g. the coordinator's startup query) must wait."""
         return self._client is not None
+
+    @property
+    def needs_reconnect(self) -> bool:
+        """True after an established connection dropped; never before the first connect or after disconnect()."""
+        return self._connection_lost
 
     async def connect(
         self,
@@ -174,6 +180,7 @@ class LymowMqttClient:
             await client.__aexit__(*sys.exc_info())
             raise
         self._client = client
+        self._connection_lost = False
 
         self._listen_task = asyncio.create_task(self._listen_loop())
         _LOGGER.debug("MQTT connected to %s", self._host)
@@ -189,6 +196,7 @@ class LymowMqttClient:
         await self.connect(self._things, access_key, secret_key, session_token)
 
     async def disconnect(self) -> None:
+        self._connection_lost = False
         if self._listen_task:
             self._listen_task.cancel()
             try:
@@ -230,15 +238,31 @@ class LymowMqttClient:
         await self._client.publish(topic, wrap_envelope(pb_bytes), qos=1)
 
     async def _listen_loop(self) -> None:
-        if not self._client:
+        client = self._client
+        if not client:
             return
         try:
-            async for message in self._client.messages:
+            async for message in client.messages:
                 self._dispatch(message)
         except asyncio.CancelledError:
             pass  # expected when the task is cancelled on shutdown
+        except (aiomqtt.MqttError, OSError) as err:
+            # Only the class name: transport errors can echo the presigned URL.
+            _LOGGER.warning("Lymow MQTT connection lost (%s), reconnecting on the next poll", type(err).__name__)
+            await self._drop_client(client)
         except Exception:
             _LOGGER.exception("MQTT listen loop exited unexpectedly")
+            await self._drop_client(client)
+
+    async def _drop_client(self, client: aiomqtt.Client) -> None:
+        if self._client is not client:
+            return
+        self._client = None
+        self._connection_lost = True
+        try:
+            await client.__aexit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Closing the dropped MQTT client raised", exc_info=True)
 
     def _dispatch(self, message: aiomqtt.Message) -> None:
         topic = str(message.topic)

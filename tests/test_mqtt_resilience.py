@@ -152,7 +152,8 @@ async def test_reconnect_resubscribes_to_all_things(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_listen_loop_swallows_mqtt_error_mid_stream(caplog):
-    """Listen loop must log and exit cleanly on MqttError so coordinator can reconnect."""
+    """A broker drop closes the dead client and flags it so the coordinator reconnects."""
+    closed = {"v": False}
 
     class FakeClient:
         def __init__(self):
@@ -163,16 +164,85 @@ async def test_listen_loop_swallows_mqtt_error_mid_stream(caplog):
                 ]
             )
 
+        async def __aexit__(self, *a):
+            closed["v"] = True
+
     client, _, onlines = _make_mqtt()
     client._things = ["t1"]
     client._client = FakeClient()
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.WARNING):
         await client._listen_loop()  # must not raise
 
     # First message delivered before the disconnect happened.
     assert onlines == [("t1", True)]
-    # Disconnect is logged as a listen-loop exception.
-    assert "MQTT listen loop exited unexpectedly" in caplog.text
+    assert "Lymow MQTT connection lost (MqttError)" in caplog.text
+    assert "broker disconnected" not in caplog.text
+    assert closed["v"] is True
+    assert client.is_connected is False
+    assert client.needs_reconnect is True
+    assert client._things == ["t1"]
+
+
+@pytest.mark.asyncio
+async def test_listen_loop_oserror_marks_connection_lost():
+    class FakeClient:
+        messages = _AsyncIter([OSError("network unreachable")])
+
+    client, _, _ = _make_mqtt()
+    client._client = FakeClient()  # no __aexit__: closing it raises, which must be swallowed
+    await client._listen_loop()
+    assert client.is_connected is False
+    assert client.needs_reconnect is True
+
+
+@pytest.mark.asyncio
+async def test_listen_loop_leaves_a_newer_client_alone():
+    """A stale loop finishing after a reconnect must not drop the new connection."""
+
+    newer = object()
+    client, _, _ = _make_mqtt()
+
+    class _SwapThenFail:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            client._client = newer  # a reconnect happened while this loop was ending
+            raise aiomqtt.MqttError("old socket died")
+
+    class OldClient:
+        messages = _SwapThenFail()
+
+    client._client = OldClient()
+    await client._listen_loop()
+    assert client._client is newer
+    assert client.needs_reconnect is False
+
+
+@pytest.mark.asyncio
+async def test_connect_and_disconnect_clear_needs_reconnect(monkeypatch):
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.messages = _AsyncIter([])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def subscribe(self, topic, qos):
+            pass
+
+    monkeypatch.setattr(aiomqtt, "Client", FakeClient)
+    client, _, _ = _make_mqtt()
+    assert client.needs_reconnect is False  # never before the first connect
+    client._connection_lost = True
+    await client.connect(["t1"], "k", "s", None)
+    assert client.needs_reconnect is False
+    client._connection_lost = True
+    await client.disconnect()
+    assert client.needs_reconnect is False  # a deliberate disconnect is not a drop
 
 
 @pytest.mark.asyncio

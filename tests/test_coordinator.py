@@ -6,6 +6,7 @@ from __future__ import annotations
 # Minimal stubs so coordinator.py can import without the HA stack
 # ---------------------------------------------------------------------------
 import asyncio
+import logging
 import sys
 import types
 from datetime import UTC, datetime
@@ -123,6 +124,7 @@ def _make_coordinator(
     mqtt = MagicMock()
     mqtt.disconnect = AsyncMock()
     mqtt.async_publish_command = AsyncMock()
+    mqtt.needs_reconnect = False
 
     api = MagicMock()
     api.get_device_info = AsyncMock(return_value=rest_data or {"workStatus": 5, "battery": 100})
@@ -412,6 +414,43 @@ async def test_update_data_propagates_auth_failed_not_update_failed() -> None:
     assert not isinstance(ConfigEntryAuthFailed(), UpdateFailed)
 
 
+@pytest.mark.asyncio
+async def test_update_data_reconnects_dropped_mqtt_with_fresh_creds(caplog) -> None:
+    coord, mqtt, _ = _make_coordinator()
+    _setup_auth(coord)
+    coord._aws_creds_expiry = datetime.now(UTC)  # refreshed this poll → ak/sk/st
+    mqtt.needs_reconnect = True
+    mqtt.connect = AsyncMock()
+    with caplog.at_level(logging.INFO):
+        result = await coord._async_update_data()
+    mqtt.connect.assert_awaited_once_with([THING], "ak", "sk", "st")
+    assert "Lymow MQTT reconnected" in caplog.text
+    assert THING in result
+
+
+@pytest.mark.asyncio
+async def test_update_data_survives_failed_mqtt_reconnect(caplog) -> None:
+    coord, mqtt, _ = _make_coordinator(rest_data={"workStatus": 5})
+    _setup_auth(coord)
+    mqtt.needs_reconnect = True
+    mqtt.connect = AsyncMock(side_effect=OSError("network unreachable"))
+    with caplog.at_level(logging.DEBUG):
+        result = await coord._async_update_data()
+    mqtt.connect.assert_awaited_once_with([THING], "ak0", "sk0", "st0")
+    assert result[THING]["workStatus"] == 5
+    assert "Lymow MQTT reconnect failed, retrying on the next poll: OSError" in caplog.text
+    assert "Lymow MQTT reconnected" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_update_data_does_not_connect_mqtt_before_first_connect() -> None:
+    coord, mqtt, _ = _make_coordinator()
+    _setup_auth(coord)
+    mqtt.connect = AsyncMock()  # needs_reconnect stays False until a connection has dropped
+    await coord._async_update_data()
+    mqtt.connect.assert_not_awaited()
+
+
 def test_set_auth_context_and_expiry_helpers() -> None:
     from datetime import timedelta
 
@@ -440,6 +479,7 @@ async def test_async_update_data_multiple_devices() -> None:
     mqtt = MagicMock()
     mqtt.disconnect = AsyncMock()
     mqtt.async_publish_command = AsyncMock()
+    mqtt.needs_reconnect = False
 
     api = MagicMock()
     api.get_device_info = AsyncMock(side_effect=lambda thing: {"thing": thing, "battery": 50})
