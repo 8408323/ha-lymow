@@ -15,6 +15,7 @@ commit history and pull requests. When cutting a release, move items from
 
 ### Fixed
 - Live mower status now comes back by itself after an internet outage. Before, a dropped MQTT connection stayed dead until Home Assistant was restarted, so state only updated through the slower REST poll. The integration now notices the drop, logs one warning and reconnects on the next poll with fresh credentials, retrying until the network is back.
+- The mower's device info (serial number and firmware version) is built the way Home Assistant 2026.12 and later expect, so the deprecation warning in the log is gone. The old way stops working in Home Assistant 2027.12. Older versions still work.
 
 ## [0.3.4] - 2026-06-28
 
