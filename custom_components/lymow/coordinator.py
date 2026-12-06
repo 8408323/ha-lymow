@@ -15,6 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
+import aiomqtt
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
@@ -352,6 +353,7 @@ class LymowCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._id_token: str | None = None
         self._token_expiry: datetime | None = None
         self._aws_creds_expiry: datetime | None = None
+        self._aws_creds: dict[str, Any] | None = None
         self._refresh_token_updated: Callable[[str], None] | None = None
 
     # ------------------------------------------------------------------
@@ -725,6 +727,7 @@ class LymowCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._id_token = tokens.get("IdToken")
         self._token_expiry = self._expiry_from_expires_in(tokens.get("ExpiresIn"))
         self._aws_creds_expiry = self._expiry_from_timestamp(creds.get("credentials", {}).get("Expiration"))
+        self._aws_creds = creds.get("credentials")
         self._refresh_token_updated = refresh_token_updated
 
     @staticmethod
@@ -802,6 +805,18 @@ class LymowCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         aws = creds["credentials"]
         self._client.update_aws_credentials(aws["AccessKeyId"], aws["SecretKey"], aws.get("SessionToken"))
         self._aws_creds_expiry = self._expiry_from_timestamp(aws.get("Expiration"))
+        self._aws_creds = aws
+
+    async def _async_reconnect_mqtt(self) -> None:
+        """Re-open a dropped MQTT connection; a failure is retried on the next poll."""
+        aws = self._aws_creds
+        things = [d["deviceThingName"] for d in self.devices]
+        try:
+            await self._mqtt.connect(things, aws["AccessKeyId"], aws["SecretKey"], aws.get("SessionToken"))
+        except (aiomqtt.MqttError, OSError) as err:
+            _LOGGER.debug("Lymow MQTT reconnect failed, retrying on the next poll: %s", type(err).__name__)
+            return
+        _LOGGER.info("Lymow MQTT reconnected")
 
     # ------------------------------------------------------------------
     # REST polling
@@ -809,6 +824,8 @@ class LymowCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         await self._async_ensure_auth()
+        if self._aws_creds is not None and self._mqtt.needs_reconnect:
+            await self._async_reconnect_mqtt()
         try:
             result: dict[str, dict[str, Any]] = {}
             for device in self.devices:

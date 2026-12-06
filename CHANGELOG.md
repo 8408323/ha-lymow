@@ -13,6 +13,9 @@ commit history and pull requests. When cutting a release, move items from
 
 ## [Unreleased]
 
+### Fixed
+- Live mower status now comes back by itself after an internet outage. Before, a dropped MQTT connection stayed dead until Home Assistant was restarted, so state only updated through the slower REST poll. The integration now notices the drop, logs one warning and reconnects on the next poll with fresh credentials, retrying until the network is back.
+
 ## [0.3.4] - 2026-06-28
 
 ### Changed

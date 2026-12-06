@@ -348,6 +348,8 @@ async def test_listen_loop_handles_unexpected_exception(caplog):
     with caplog.at_level(logging.ERROR):
         await client._listen_loop()
     assert "MQTT listen loop exited unexpectedly" in caplog.text
+    assert client.is_connected is False
+    assert client.needs_reconnect is True
 
 
 # ---------------------------------------------------------------------------
